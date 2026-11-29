@@ -1,8 +1,0 @@
-__pycache__/
-.venv/
-expenses.db
-expenses.db-journal
-expenses.db-wal
-expenses.db-shm
-backups/
-*.db

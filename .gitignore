@@ -2,3 +2,65 @@ __pycache__/
 .venv/
 expenses.db
 expenses.db-journal
+
+# macOS metadata
+.DS_Store
+
+# Virtual environments and local configuration
+venv/
+env/
+ENV/
+.virtualenv/
+.env
+.env.*
+*.env
+.envrc
+.direnv/
+
+# Credentials and private keys
+credentials/
+secrets/
+credentials*.json
+credentials*.yaml
+credentials*.yml
+secrets.*
+client_secret*.json
+service-account*.json
+.netrc
+.npmrc
+.pypirc
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+id_rsa
+id_ed25519
+
+# Local databases and backups
+expenses.db-wal
+expenses.db-shm
+backups/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Personal financial records and exports
+data/
+exports/
+imports/
+records/
+statements/
+receipts/
+*.csv
+*.tsv
+*.ofx
+*.qfx
+*.qif
+*.xlsx
+*.xls
+*.ods
+*.pdf

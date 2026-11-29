@@ -1,101 +1,94 @@
-# 💸 Expense Tracker MCP Server
+# 💸 Personal Finance MCP Server
 
-A local [MCP](https://modelcontextprotocol.io) server that lets Claude Desktop log, edit,
-search and summarise your personal expenses and credits. Built with **FastMCP**, **SQLite**
-and **uv**. Data is stored in `expenses.db` next to `main.py` (created automatically).
+> Talk to Claude to run your money: log expenses and income, set budgets, get monthly analysis,
+> automate recurring bills and track investments. A **Model Context Protocol (MCP)** server built with
+> FastMCP + SQLite + uv. See [CHANGES.md](CHANGES.md) for the v2.0 changelog.
 
-## Tools
+## 🧩 What I built
+A personal finance tracker with no UI of its own. Claude is the interface: *"I spent 249.50 on lunch"*,
+*"Am I on track with my food budget?"*, *"Bought 10 units of Nifty fund at 245.30"*. Claude calls the tools
+this server exposes; the server validates input, does the arithmetic in Python/SQL, and stores everything in SQLite.
 
-| Tool | What it does |
+```
+You ──► Claude ──(MCP over HTTP or stdio)──► main.py (FastMCP) ──► expenses.db (SQLite)
+```
+
+## 🛠️ Tools & technologies
+| Tool | Role |
 |---|---|
-| `add_expense` | Log money spent (amount, category, description, payment method, date) |
-| `add_credit` | Log money received: income, refunds, reimbursements |
-| `list_expenses` | List records; filter by `start_date`, `end_date`, `category`, `search`, `kind`; paged |
-| `summarize_expenses` | Totals, **net balance** (credits − expenses), category breakdowns with % share, largest expense, avg spend/day |
-| `edit_expense` | Update any field of a record by `id` (only the fields you pass change) |
-| `delete_expense` | Delete a record by `id` (returns what was deleted) |
+| **Python 3.12** | Server language |
+| **[FastMCP](https://gofastmcp.com)** | Turns typed Python functions into MCP tools, prompts and resources |
+| **[Model Context Protocol](https://modelcontextprotocol.io)** | Open standard for Claude to call tools |
+| **SQLite** (stdlib) | Storage, with versioned migrations |
+| **[uv](https://docs.astral.sh/uv/)** | Environment + dependency management |
+| **FastMCP Gateway** | Optional managed hosting from GitHub |
 
-Extras: resource `expense://categories` (suggested + already-used categories) and the
-prompt `monthly_review`. Amounts are stored as integer cents (no floating-point drift),
-dates are `YYYY-MM-DD`, and every tool returns `{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
+## ✨ Features (29 tools)
+- **Cash flow:** `add_expense`, `add_credit`, `list_expenses`, `summarize_expenses`, `edit_expense`, `delete_expense`
+- **Budgets:** `set_budget`, `list_budgets`, `delete_budget`, `budget_status` (projections, at-risk alerts, safe daily spend)
+- **Analysis:** `monthly_report`, `compare_months`, `spending_trends`, `find_unusual_spending`
+- **Recurring:** `add_recurring`, `list_recurring`, `delete_recurring`, `apply_recurring`
+- **Investments:** `add_investment_transaction`, `record_dividend`, `record_price`, `list_investment_transactions`,
+  `delete_investment_transaction`, `list_holdings`, `portfolio_summary`, `investment_returns` (XIRR), `net_worth`
+- **Data:** `export_csv`, `backup_database`
+- **Prompts:** `monthly_review`, `budget_check`, `investment_checkup`; **resource:** `expense://categories`
 
-## Setup
+Design choices: amounts stored as integer cents; exact decimals for units/prices; parameterised SQL everywhere;
+investments are kept separate from expenses so spending and net balance stay accurate; every tool returns
+`{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
 
-Requires [uv](https://docs.astral.sh/uv/getting-started/installation/).
-
+## Setup & test
 ```bash
-cd expense-tracker-mcp-server
-uv sync            # creates .venv from uv.lock
-uv run test_smoke.py   # optional: end-to-end self test (uses a temp database)
+uv sync
+uv run test_smoke.py                    # full self-test (temp database)
+uv run fastmcp inspect main.py:mcp      # what a host like FastMCP Gateway will see
+uv run fastmcp dev inspector main.py    # MCP Inspector UI
 ```
 
-## Test with MCP Inspector
+## Run it
+| Mode | Command | Endpoint |
+|---|---|---|
+| HTTP (default) | `uv run main.py` | `http://127.0.0.1:8000/mcp` (health: `/health`) |
+| stdio | `MCP_TRANSPORT=stdio uv run main.py` | for Claude Desktop |
 
-```bash
-uv run fastmcp dev inspector main.py
-```
+Env vars: `EXPENSE_DB_PATH`, `MCP_TRANSPORT`, `HOST`, `PORT`, `EXPENSE_MCP_TOKEN`
+(if set, clients must send `Authorization: Bearer <token>`; use it whenever you expose the port beyond localhost).
 
-Open the URL it prints (usually http://localhost:6274), go to **Tools**, and try
-`add_expense` → `list_expenses` → `summarize_expenses`.
-
-You can also run the server directly over stdio (it will wait silently for a client; Ctrl+C to quit):
-
-```bash
-uv run main.py
-```
-
-## Connect to Claude Desktop
-
-Open the config file:
-
-- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
-
-(Or in Claude Desktop: **Settings → Developer → Edit Config**.)
-
-Add this, replacing the path with the **absolute path** to this folder:
-
+## Connect to Claude Desktop (local, stdio)
+Edit `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/`, Windows: `%APPDATA%\Claude\`):
 ```json
 {
   "mcpServers": {
     "expense-tracker": {
       "command": "uv",
-      "args": [
-        "--directory",
-        "/ABSOLUTE/PATH/TO/expense-tracker-mcp-server",
-        "run",
-        "main.py"
-      ]
+      "args": ["--directory", "/ABSOLUTE/PATH/TO/expense-tracker-mcp-server", "run", "main.py"],
+      "env": { "MCP_TRANSPORT": "stdio" }
     }
   }
 }
 ```
+Fully quit and reopen Claude Desktop. (`"env": {"MCP_TRANSPORT": "stdio"}` is required now that HTTP is the default.)
 
-Windows example path: `"C:\\Users\\you\\projects\\expense-tracker-mcp-server"` (double backslashes).
+## Deploy to FastMCP Gateway (HTTP)
+1. Push this repo to GitHub (`main` branch).
+2. Sign in at https://horizon.prefect.io with GitHub, create a project from the repo, and set the entrypoint to **`main.py:mcp`**.
+3. It deploys to a URL like `https://<name>.fastmcp.app/mcp` with built-in OAuth; it redeploys on every push to `main`.
+   Use the connection snippets it shows to add the server to Claude.
 
-> If Claude Desktop can't find `uv`, replace `"uv"` with its full path
-> (`which uv` on macOS/Linux, `where uv` on Windows).
-
-**Fully quit and reopen Claude Desktop.** You should see `expense-tracker` under the tools menu.
-
-Alternatively, FastMCP can write the config for you:
-
-```bash
-uv run fastmcp install claude-desktop main.py
-```
+⚠️ **SQLite on a hosted server:** confirm the platform keeps the database file across redeploys (add a record,
+redeploy, check it is still there). If not, use a host with a persistent volume or move storage to a hosted database.
+Use `export_csv` for your own copies. Your local `expenses.db` is not in Git, so production starts empty.
 
 ## Try it
-
-- "I spent 249.50 on lunch today, paid by card."
-- "Got a 300 refund from Amazon yesterday."
-- "Show everything I spent on food this month."
-- "Summarise November. What's my net balance?"
-- "Change expense 3 to 280." / "Delete expense 5."
+- "Set a food budget of 8000 and an overall budget of 40000."
+- "How am I doing against my budgets this month?"
+- "Give me my November report and compare it with October."
+- "Add rent of 15000 on the 1st as a recurring expense, then apply this month's recurring items."
+- "I bought 10 units of Nifty Index Fund at 245.30 today. Record the price as 250 and show my portfolio."
+- "What's my net worth and my XIRR?"
 
 ## Troubleshooting
-
-- **Server not showing up:** check the JSON is valid and the path is absolute; view logs in
-  `~/Library/Logs/Claude/mcp*.log` (macOS) or `%APPDATA%\Claude\logs` (Windows).
-- **Never `print()` in `main.py`**: stdout is the MCP protocol channel; use `sys.stderr`.
-- **Reset data:** stop the server and delete `expenses.db`.
-- **Use a different DB location:** set the `EXPENSE_DB_PATH` environment variable.
+- Claude Desktop can't connect after upgrading: add the `MCP_TRANSPORT=stdio` env (above).
+- Never `print()` to stdout in stdio mode; stdout is the protocol channel.
+- Reset data: stop the server and delete `expenses.db`. Logs (macOS): `~/Library/Logs/Claude/mcp*.log`.
+- This is bookkeeping, not financial advice.

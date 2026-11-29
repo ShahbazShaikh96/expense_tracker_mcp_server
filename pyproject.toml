@@ -1,7 +1,7 @@
 [project]
 name = "expense-tracker-mcp-server"
-version = "0.1.0"
-description = "Local MCP server for a personal expense tracker (FastMCP + SQLite)"
+version = "2.0.0"
+description = "Personal finance MCP server: expenses, budgets, analysis, recurring items and investments (FastMCP + SQLite)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

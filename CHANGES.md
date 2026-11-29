@@ -1,0 +1,84 @@
+# What changed in v2.0
+
+`main.py` grew from 6 tools to **29 tools, 3 prompts and 1 resource**. Everything from v1 still works
+the same way, and your existing `expenses.db` is upgraded automatically on first start (no data lost).
+Every changed or new block in `main.py` is tagged **`[NEW]`**, **`[CHANGED]`** or **`[UNCHANGED]`** in a comment.
+
+## 1. Deployment: HTTP transport  `[CHANGED]`
+
+| | v1 | v2 |
+|---|---|---|
+| Default transport | stdio only | **HTTP** (`http://HOST:PORT/mcp`) |
+| Switch to stdio | n/a | `MCP_TRANSPORT=stdio` (use this for Claude Desktop's JSON config) |
+| Host / port | n/a | `HOST` (default `127.0.0.1`), `PORT` (default `8000`) |
+| Auth when self-hosting | n/a | optional `EXPENSE_MCP_TOKEN` -> clients must send `Authorization: Bearer <token>` |
+| Health check | n/a | `GET /health` -> `{"status":"ok",...}` (also proves the DB is reachable) |
+
+**FastMCP Gateway/Cloud ignores the `if __name__ == "__main__"` block.** It imports `main.py:mcp` and serves it itself
+and provides its own OAuth, so do not set `EXPENSE_MCP_TOKEN` there.
+
+## 2. Database  `[CHANGED]`
+- `init_db()` is now **versioned** (`PRAGMA user_version`, schema v2). v1 tables are untouched; v2 adds a
+  `recurring_id` column to `expenses` plus the tables `budgets`, `recurring`, `assets`,
+  `investment_transactions` and `prices`. Safe to run repeatedly and on an existing v1 database (tested).
+- WAL journal mode and a 10-second lock timeout (`get_db`) for more reliable concurrent access.
+- Money is still stored as integer cents; investment units/prices are stored as exact decimal strings.
+
+## 3. New tools
+
+**Budgets**
+| Tool | Purpose |
+|---|---|
+| `set_budget` | Monthly limit per category or `overall`; optional `month` override |
+| `list_budgets`, `delete_budget` | Manage budgets |
+| `budget_status` | Spent vs limit, % used, remaining, **projected month-end**, `ok / at_risk / over`, safe spend per day, unbudgeted categories |
+
+**Monthly analysis**
+| Tool | Purpose |
+|---|---|
+| `monthly_report` | Income, spending, net, **savings rate**, top categories, biggest expenses, weekday vs weekend, change vs last month, budget health, amount invested |
+| `compare_months` | Category-by-category change between two months |
+| `spending_trends` | Last 1-24 months of totals + per-category series |
+| `find_unusual_spending` | Flags expenses far above your normal for that category (uses only earlier history) |
+
+**Recurring**
+| Tool | Purpose |
+|---|---|
+| `add_recurring`, `list_recurring`, `delete_recurring` | Rent, subscriptions, salary rules (day 31 -> last day of short months) |
+| `apply_recurring` | Books a month's items; **idempotent** (never double-books), skips items not yet due, rejects future months |
+
+**Investments** (average-cost method; buys are *not* expenses, so spending and net balance stay accurate)
+| Tool | Purpose |
+|---|---|
+| `add_investment_transaction` | Buy/sell with units, price, fees; asset auto-created on first buy; sales validated against units held |
+| `record_dividend`, `record_price` | Income from assets; keep valuations current |
+| `list_investment_transactions`, `delete_investment_transaction` | Review/correct (deletes that would break a later sale are refused) |
+| `list_holdings` | Units, average cost, price (and its source/staleness), value, gain |
+| `portfolio_summary` | Invested, value, unrealized/realized gain, dividends, allocation by type, best/worst |
+| `investment_returns` | Absolute return and **XIRR** (date-aware annualised return, ideal for SIPs) |
+| `net_worth` | Estimated cash balance + portfolio value |
+
+**Data**
+| Tool | Purpose |
+|---|---|
+| `export_csv` | Transactions or investments as CSV text (cap 5,000 rows) |
+| `backup_database` | Consistent snapshot in `backups/` (newest 10 kept) |
+
+## 4. Prompts, resource, text  
+- `monthly_review` `[CHANGED]`: now runs the new analysis tools. `budget_check` and `investment_checkup` `[NEW]`.
+- `expense://categories` `[UNCHANGED]`.
+- Server instructions `[CHANGED]`: explain budgets, recurring items and "investments are not expenses".
+- `add_expense` / `add_credit` docstrings `[CHANGED]` (point investments to the right tool; opening-balance tip).
+- `_row` `[CHANGED]` now includes `recurring_id`.
+- **`add_expense`, `list_expenses`, `summarize_expenses`, `edit_expense`, `delete_expense` logic `[UNCHANGED]`.**
+
+## 5. Tests
+`test_smoke.py` now covers all 29 tools, the v1 -> v2 migration, error cases, XIRR maths and `/health`.
+No new dependencies: `pyproject.toml` / `uv.lock` only change the version/description.
+
+## Known limits (worth knowing before relying on it)
+- **Hosted storage:** SQLite is a file on the server's disk. I could not confirm from the docs whether FastMCP Gateway keeps
+  a persistent disk across redeploys. Test it (add a record, redeploy, check). If the disk is temporary, your data will be lost.
+- **No data import yet:** your local `expenses.db` is not in Git (by design), so a production deployment starts empty.
+- **Prices are manual** (`record_price`); unrecorded assets use their last trade price and are flagged.
+- Average-cost basis only (no FIFO/tax lots); single currency; no tax calculations. Bookkeeping, not financial advice.

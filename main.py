@@ -1,4 +1,4 @@
-"""Personal Finance Tracker — MCP server (FastMCP + SQLite). v2.0
+"""Personal Finance Tracker — MCP server (FastMCP + SQLite). v2.1
 
 Expenses + credits  ➜  budgets  ➜  monthly analysis  ➜  recurring items  ➜  investments.
 
@@ -11,7 +11,10 @@ FastMCP Gateway / Cloud: set the entrypoint to ``main.py:mcp``. The platform imp
 object and serves it over HTTP itself, so the ``__main__`` block at the bottom is ignored there.
 
 Environment variables (all optional)
-    EXPENSE_DB_PATH   where the SQLite file lives          (default: ./expenses.db)
+    EXPENSE_DB_PATH   base SQLite file/path (relative paths are project-relative)
+    EXPENSE_REQUIRE_AUTH  require a caller identity before using hosted tools
+    EXPENSE_TRUST_GATEWAY_TOKEN  use a Gateway-forwarded bearer token as identity
+    EXPENSE_IDENTITY_HEADER  optional trusted proxy header containing the user ID
     MCP_TRANSPORT     http | stdio | sse | streamable-http (default: http)
     HOST / PORT       bind address for self-hosting        (default: 127.0.0.1 / 8000)
     EXPENSE_MCP_TOKEN if set, every HTTP request must send "Authorization: Bearer <token>"
@@ -25,13 +28,18 @@ CHANGE MARKERS used in this file
 from __future__ import annotations
 
 import calendar
+import base64
+import binascii
 import csv
+import hashlib
 import io
+import json
 import os
 import secrets
 import sqlite3
 import statistics
 import sys
+import threading
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -40,6 +48,7 @@ from typing import Any, Iterator, Literal
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import AccessToken, TokenVerifier  # [NEW] optional bearer-token auth
+from fastmcp.server.dependencies import get_access_token, get_http_headers
 from starlette.requests import Request  # [NEW] for the /health route
 from starlette.responses import JSONResponse  # [NEW]
 
@@ -47,10 +56,30 @@ from starlette.responses import JSONResponse  # [NEW]
 # Setup                                                              [CHANGED]
 # --------------------------------------------------------------------------- #
 
-APP_VERSION = "2.0.0"  # [NEW]
+APP_VERSION = "2.1.0"
 SCHEMA_VERSION = 2  # [NEW] bumped whenever init_db() gains a migration
 
-DB_PATH = Path(os.environ.get("EXPENSE_DB_PATH") or Path(__file__).resolve().parent / "expenses.db")
+PROJECT_DIR = Path(__file__).resolve().parent
+_configured_db_path = os.environ.get("EXPENSE_DB_PATH", "").strip()
+_DB_PATH_EXPLICIT = bool(_configured_db_path)
+
+
+def _resolve_db_path(raw: str) -> Path:
+    """Resolve a database path, anchoring relative values to the project directory."""
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else PROJECT_DIR / path
+
+
+DB_PATH = _resolve_db_path(_configured_db_path) if _DB_PATH_EXPLICIT else PROJECT_DIR / "expenses.db"
+RUNTIME_DB_PATH = Path(os.environ.get("TMPDIR") or "/tmp") / "expense-tracker-mcp" / "expenses.db"
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Read a conventional boolean environment variable."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 # [NEW] Deployment settings
 TRANSPORT = os.environ.get("MCP_TRANSPORT", "http").strip().lower()
@@ -78,11 +107,24 @@ class StaticBearerVerifier(TokenVerifier):  # [NEW]
 
     async def verify_token(self, token: str) -> AccessToken | None:
         if secrets.compare_digest(token.encode(), self._token.encode()):
-            return AccessToken(token=token, client_id="expense-tracker-owner", scopes=[])
+            return AccessToken(
+                token=token,
+                client_id="expense-tracker-owner",
+                subject="expense-tracker-owner",
+                claims={"sub": "expense-tracker-owner"},
+                scopes=[],
+            )
         return None
 
 
 _AUTH_TOKEN = os.environ.get("EXPENSE_MCP_TOKEN", "").strip()  # [NEW]
+_REQUIRE_AUTH = _env_flag("EXPENSE_REQUIRE_AUTH", default=bool(_AUTH_TOKEN))
+_TRUST_GATEWAY_TOKEN = _env_flag("EXPENSE_TRUST_GATEWAY_TOKEN", default=False)
+_IDENTITY_HEADER = os.environ.get("EXPENSE_IDENTITY_HEADER", "").strip().lower()
+_TRUST_IDENTITY_HEADER = _env_flag("EXPENSE_TRUST_IDENTITY_HEADER", default=False)
+_LOCAL_USER_ID = os.environ.get("EXPENSE_LOCAL_USER_ID", "local-owner").strip() or "local-owner"
+_INITIALIZED_DATABASES: set[Path] = set()
+_DB_INIT_LOCK = threading.Lock()
 
 mcp = FastMCP(
     "Finance Tracker",
@@ -98,16 +140,117 @@ mcp = FastMCP(
         "- Recurring items (rent, subscriptions, salary): add_recurring, then apply_recurring each month.\n"
         "- Investments are NOT expenses: log them with add_investment_transaction / record_dividend, "
         "update prices with record_price, and use portfolio_summary, investment_returns and net_worth.\n"
+        "- Privacy: authenticated callers are automatically assigned a separate SQLite database; "
+        "never accept a user_id as a tool argument. Use account_info to verify the caller scope.\n"
         "Always let the tools do the arithmetic; explain their results in plain language. This is "
         "bookkeeping, not financial advice."
     ),
 )
 
 
+def _decode_jwt_claims(token: str) -> dict[str, Any]:
+    """Decode JWT claims without verifying them.
+
+    This is used only for an explicitly trusted Gateway boundary. Native FastMCP
+    authentication remains the preferred path because it verifies the token first.
+    """
+    parts = token.split(".")
+    if len(parts) != 3:
+        return {}
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = base64.urlsafe_b64decode(padded.encode("ascii"))
+        claims = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeError, binascii.Error, json.JSONDecodeError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def _identity_from_access_token() -> str | None:
+    """Return a stable identity from native FastMCP authentication, if present."""
+    token = get_access_token()
+    if token is None:
+        return None
+    claims = getattr(token, "claims", {}) or {}
+    for claim in ("sub", "oid", "user_id", "userId", "email"):
+        value = claims.get(claim)
+        if value is not None and str(value).strip():
+            return f"claim:{claim}:{str(value).strip()}"
+    subject = getattr(token, "subject", None)
+    if subject and str(subject).strip():
+        return f"subject:{str(subject).strip()}"
+    # A client ID identifies an OAuth application, not necessarily a person.
+    # Only use it for the explicit single-owner token mode; otherwise hash the
+    # token or fail closed rather than accidentally sharing users' data.
+    client_id = getattr(token, "client_id", None)
+    if _AUTH_TOKEN and client_id and str(client_id).strip():
+        return f"client:{str(client_id).strip()}"
+    raw_token = getattr(token, "token", "")
+    return f"token:{hashlib.sha256(str(raw_token).encode()).hexdigest()}" if raw_token else None
+
+
+def _identity_from_gateway_request() -> str | None:
+    """Derive identity from an explicitly trusted Gateway-forwarded request.
+
+    FastMCP Gateway performs authentication at its boundary. If it forwards the
+    bearer token to this process, ``EXPENSE_TRUST_GATEWAY_TOKEN=1`` lets this
+    server use its subject as the partition key without pretending to validate
+    the Gateway's token locally. A configured identity header is an alternative
+    for gateways that forward a verified subject separately.
+    """
+    if _TRUST_IDENTITY_HEADER and _IDENTITY_HEADER:
+        headers = get_http_headers(include_all=True)
+        value = headers.get(_IDENTITY_HEADER, "").strip()
+        if value:
+            return f"header:{_IDENTITY_HEADER}:{value}"
+
+    if not _TRUST_GATEWAY_TOKEN:
+        return None
+    headers = get_http_headers(include={"authorization"})
+    authorization = headers.get("authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        return None
+    raw_token = authorization[7:].strip()
+    if not raw_token:
+        return None
+    claims = _decode_jwt_claims(raw_token)
+    for claim in ("sub", "oid", "user_id", "userId", "email"):
+        value = claims.get(claim)
+        if value is not None and str(value).strip():
+            return f"gateway:{claim}:{str(value).strip()}"
+    # Opaque tokens are still isolated; a later refresh may create a new
+    # partition, but it cannot expose another caller's records.
+    return f"gateway-token:{hashlib.sha256(raw_token.encode()).hexdigest()}"
+
+
+def _current_user_id() -> str:
+    """Resolve the caller identity used to partition all financial data."""
+    identity = _identity_from_access_token() or _identity_from_gateway_request()
+    if identity:
+        return identity
+    if _REQUIRE_AUTH:
+        raise PermissionError(
+            "No authenticated user identity was available. Enable FastMCP Gateway "
+            "authentication and configure EXPENSE_TRUST_GATEWAY_TOKEN=1, or set "
+            "EXPENSE_IDENTITY_HEADER plus EXPENSE_TRUST_IDENTITY_HEADER=1."
+        )
+    return f"local:{_LOCAL_USER_ID}"
+
+
+def _active_db_path() -> Path:
+    """Return the SQLite file for the current caller without using raw user input in paths."""
+    user_id = _current_user_id()
+    if user_id == f"local:{_LOCAL_USER_ID}":
+        return DB_PATH
+    digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:32]
+    return DB_PATH.parent / "users" / f"user-{digest}.db"
+
+
 @contextmanager
-def get_db() -> Iterator[sqlite3.Connection]:
-    """Open a connection, commit on success, roll back on error, always close."""
-    conn = sqlite3.connect(DB_PATH, timeout=10)  # [CHANGED] wait up to 10s if the DB is briefly locked
+def _connection(path: Path) -> Iterator[sqlite3.Connection]:
+    """Open one SQLite connection for ``path`` with transaction handling."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
@@ -120,16 +263,14 @@ def get_db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def init_db() -> None:  # [CHANGED] now versioned: creates v1 tables, then migrates forward safely
-    """Create tables/indexes and apply migrations. Safe to run on every start, and safe on a v1 database."""
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with get_db() as conn:
+def _initialize_db(path: Path) -> None:
+    """Create tables/indexes and apply migrations to one database file."""
+    with _connection(path) as conn:
         try:  # WAL = better concurrency; ignore if the filesystem doesn't support it
             conn.execute("PRAGMA journal_mode = WAL")
         except sqlite3.DatabaseError:
             pass
 
-        # ---- v1 schema [UNCHANGED] ----
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS expenses (
@@ -140,7 +281,7 @@ def init_db() -> None:  # [CHANGED] now versioned: creates v1 tables, then migra
                 category       TEXT    NOT NULL,
                 description    TEXT    NOT NULL DEFAULT '',
                 payment_method TEXT    NOT NULL DEFAULT '',
-                date           TEXT    NOT NULL,            -- ISO YYYY-MM-DD
+                date           TEXT    NOT NULL,
                 created_at     TEXT    NOT NULL DEFAULT (datetime('now'))
             );
             CREATE INDEX IF NOT EXISTS idx_expenses_date     ON expenses(date);
@@ -149,7 +290,6 @@ def init_db() -> None:  # [CHANGED] now versioned: creates v1 tables, then migra
             """
         )
 
-        # ---- [NEW] v2 migration: budgets, recurring, investments ----
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version < 2:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(expenses)")}
@@ -160,8 +300,8 @@ def init_db() -> None:  # [CHANGED] now versioned: creates v1 tables, then migra
                 CREATE INDEX IF NOT EXISTS idx_expenses_recurring ON expenses(recurring_id);
 
                 CREATE TABLE IF NOT EXISTS budgets (
-                    category    TEXT    NOT NULL,                 -- a category, or 'overall'
-                    month       TEXT    NOT NULL DEFAULT '',      -- '' = every month, 'YYYY-MM' = override
+                    category    TEXT    NOT NULL,
+                    month       TEXT    NOT NULL DEFAULT '',
                     limit_cents INTEGER NOT NULL CHECK (limit_cents > 0),
                     PRIMARY KEY (category, month)
                 );
@@ -174,8 +314,8 @@ def init_db() -> None:  # [CHANGED] now versioned: creates v1 tables, then migra
                     description    TEXT    NOT NULL DEFAULT '',
                     payment_method TEXT    NOT NULL DEFAULT '',
                     day_of_month   INTEGER NOT NULL CHECK (day_of_month BETWEEN 1 AND 31),
-                    start_month    TEXT    NOT NULL,              -- YYYY-MM
-                    end_month      TEXT                           -- YYYY-MM or NULL (no end)
+                    start_month    TEXT    NOT NULL,
+                    end_month      TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS assets (
@@ -185,7 +325,6 @@ def init_db() -> None:  # [CHANGED] now versioned: creates v1 tables, then migra
                     asset_type TEXT NOT NULL DEFAULT 'stock'
                 );
 
-                -- units/price are exact decimal strings (no float drift); money is integer cents.
                 CREATE TABLE IF NOT EXISTS investment_transactions (
                     id           INTEGER PRIMARY KEY AUTOINCREMENT,
                     asset_id     INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -193,7 +332,7 @@ def init_db() -> None:  # [CHANGED] now versioned: creates v1 tables, then migra
                     units        TEXT    NOT NULL DEFAULT '0',
                     price        TEXT    NOT NULL DEFAULT '0',
                     fees_cents   INTEGER NOT NULL DEFAULT 0 CHECK (fees_cents >= 0),
-                    amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),  -- buy: cost+fees, sell: proceeds-fees
+                    amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
                     date         TEXT    NOT NULL,
                     note         TEXT    NOT NULL DEFAULT '',
                     created_at   TEXT    NOT NULL DEFAULT (datetime('now'))
@@ -208,7 +347,38 @@ def init_db() -> None:  # [CHANGED] now versioned: creates v1 tables, then migra
                 );
                 """
             )
-            conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
+            conn.execute("PRAGMA user_version = 2")
+
+
+def init_db(path: Path | None = None) -> None:
+    """Initialize one database, falling back when the packaged app directory is read-only."""
+    global DB_PATH
+    target = path or DB_PATH
+    try:
+        _initialize_db(target)
+    except (OSError, sqlite3.OperationalError) as exc:
+        can_fallback = path is None and not _DB_PATH_EXPLICIT and target == DB_PATH
+        if not can_fallback or "unable to open database file" not in str(exc).lower():
+            raise RuntimeError(
+                f"Unable to open SQLite database at {target}. Set EXPENSE_DB_PATH "
+                "to a writable persistent location."
+            ) from exc
+        _initialize_db(RUNTIME_DB_PATH)
+        DB_PATH = RUNTIME_DB_PATH
+        target = DB_PATH
+    _INITIALIZED_DATABASES.add(target)
+
+
+@contextmanager
+def get_db() -> Iterator[sqlite3.Connection]:
+    """Open the current caller's database, committing or rolling back safely."""
+    path = _active_db_path()
+    if path not in _INITIALIZED_DATABASES:
+        with _DB_INIT_LOCK:
+            if path not in _INITIALIZED_DATABASES:
+                init_db(path)
+    with _connection(path) as conn:
+        yield conn
 
 
 init_db()
@@ -220,6 +390,27 @@ init_db()
 
 def _error(message: str) -> dict[str, Any]:  # [UNCHANGED]
     return {"ok": False, "error": message}
+
+
+@mcp.tool
+def account_info() -> dict[str, Any]:
+    """Show the current authentication and storage scope without exposing the user ID.
+
+    This is useful after connecting through FastMCP Gateway: ``authenticated``
+    should be true, and the scope fingerprint should remain stable for that user.
+    """
+    try:
+        identity = _current_user_id()
+    except PermissionError as exc:
+        return _error(str(exc))
+    return {
+        "ok": True,
+        "authenticated": not identity.startswith("local:"),
+        "scope_fingerprint": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12],
+        "storage": "separate SQLite database for this authenticated caller"
+        if not identity.startswith("local:")
+        else "local project SQLite database",
+    }
 
 
 def _today() -> date:  # [NEW] one place to get "today" (keeps tools free of the `date` param clash)
@@ -1671,11 +1862,12 @@ def backup_database() -> dict[str, Any]:
     Note: this saves on the machine running the server. On a hosted deployment that disk may be
     temporary; use export_csv to take a copy of your data with you.
     """
-    folder = DB_PATH.parent / "backups"
-    target = folder / f"expenses-{datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
     try:
+        active_path = _active_db_path()
+        folder = active_path.parent / "backups"
+        target = folder / f"expenses-{datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
         folder.mkdir(parents=True, exist_ok=True)
-        src = sqlite3.connect(DB_PATH)
+        src = sqlite3.connect(active_path)
         dst = sqlite3.connect(target)
         try:
             src.backup(dst)
@@ -1746,7 +1938,9 @@ def investment_checkup() -> str:
 async def health(request: Request) -> JSONResponse:
     """Plain HTTP liveness probe; touches the database so it also proves storage works."""
     try:
-        with get_db() as conn:
+        # Liveness must not depend on a caller identity; Gateway health checks are
+        # commonly unauthenticated. Tool calls still use the caller's partition.
+        with _connection(DB_PATH) as conn:
             conn.execute("SELECT 1").fetchone()
         return JSONResponse({"status": "ok", "version": APP_VERSION, "schema": SCHEMA_VERSION})
     except Exception as exc:  # pragma: no cover

@@ -57,6 +57,7 @@ async def main_test() -> None:
     async with Client(mcp) as c:
         tools = {t.name for t in await c.list_tools()}
         expected = {
+            "account_info",
             "add_expense", "list_expenses", "summarize_expenses", "edit_expense", "delete_expense", "add_credit",
             "set_budget", "list_budgets", "delete_budget", "budget_status", "monthly_report", "compare_months",
             "spending_trends", "find_unusual_spending", "add_recurring", "list_recurring", "delete_recurring",
@@ -65,6 +66,8 @@ async def main_test() -> None:
             "portfolio_summary", "investment_returns", "net_worth", "export_csv", "backup_database",
         }
         assert expected <= tools, f"missing tools: {expected - tools}"
+        account = ok(await call(c, "account_info"))
+        assert account["authenticated"] is False and account["storage"] == "local project SQLite database"
 
         # ---- v1 behaviour (regression) ---------------------------------------------------
         r = ok(await call(c, "add_expense", amount=250.5, category="Food", description="Lunch", date="2026-11-01"))

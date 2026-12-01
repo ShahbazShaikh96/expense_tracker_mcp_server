@@ -82,3 +82,24 @@ No new dependencies: `pyproject.toml` / `uv.lock` only change the version/descri
 - **No data import yet:** your local `expenses.db` is not in Git (by design), so a production deployment starts empty.
 - **Prices are manual** (`record_price`); unrecorded assets use their last trade price and are flagged.
 - Average-cost basis only (no FIFO/tax lots); single currency; no tax calculations. Bookkeeping, not financial advice.
+
+# What changed in v2.1
+
+## Gateway-safe SQLite startup
+
+- Relative `EXPENSE_DB_PATH` values are anchored to the project directory.
+- If the implicit project-local database cannot be opened (for example, a hosted `/app` directory is
+  read-only), startup falls back to `/tmp/expense-tracker-mcp/expenses.db` instead of failing with
+  `OperationalError: unable to open database file`.
+- An explicitly configured path still fails clearly when it is not writable, so a durable mount can be
+  selected deliberately.
+
+## Per-caller privacy
+
+- Authenticated callers use separate SQLite files under `users/`, keyed by a SHA-256 fingerprint of the
+  authenticated identity. All financial tools, resources, exports and backups use the active caller's file.
+- `account_info` reports whether the current request is authenticated without returning the raw identity.
+- `test_isolation.py` verifies that two authenticated identities receive different databases.
+- Hosted deployments can fail closed with `EXPENSE_REQUIRE_AUTH=1`; Gateway deployments may opt into the
+  trusted forwarding path with `EXPENSE_TRUST_GATEWAY_TOKEN=1` or a configured verified identity header.
+- Local stdio keeps the existing single-owner project database behavior.

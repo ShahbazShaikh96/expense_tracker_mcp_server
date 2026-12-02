@@ -1,20 +1,22 @@
-"""Personal Finance Tracker — MCP server (FastMCP + SQLite). v2.1
+"""Personal Finance Tracker — MCP server (FastMCP + SQLite). v2.2
 
 Expenses + credits  ➜  budgets  ➜  monthly analysis  ➜  recurring items  ➜  investments.
 
-Run locally over HTTP (default):   uv run main.py             -> http://127.0.0.1:8000/mcp
+Run locally over HTTP:              EXPENSE_REQUIRE_AUTH=0 EXPENSE_REQUIRE_PERSISTENT_DB=0 uv run main.py
 Run over stdio (Claude Desktop):   MCP_TRANSPORT=stdio uv run main.py
-Inspect:                           uv run fastmcp dev inspector main.py
-Verify it loads:                   uv run fastmcp inspect main.py:mcp
+Inspect:                           EXPENSE_REQUIRE_AUTH=0 EXPENSE_REQUIRE_PERSISTENT_DB=0 uv run fastmcp dev inspector main.py
+Verify it loads:                   EXPENSE_REQUIRE_AUTH=0 EXPENSE_REQUIRE_PERSISTENT_DB=0 uv run fastmcp inspect main.py:mcp
 
 FastMCP Gateway / Cloud: set the entrypoint to ``main.py:mcp``. The platform imports the ``mcp``
 object and serves it over HTTP itself, so the ``__main__`` block at the bottom is ignored there.
 
 Environment variables (all optional)
     EXPENSE_DB_PATH   base SQLite file/path (relative paths are project-relative)
-    EXPENSE_REQUIRE_AUTH  require a caller identity before using hosted tools
+    EXPENSE_REQUIRE_AUTH  require a caller identity; defaults to true for HTTP and false for stdio
     EXPENSE_TRUST_GATEWAY_TOKEN  use a Gateway-forwarded bearer token as identity
     EXPENSE_IDENTITY_HEADER  optional trusted proxy header containing the user ID
+    EXPENSE_REQUIRE_PERSISTENT_DB  require an explicitly configured database path in secure/hosted mode
+    EXPENSE_ALLOW_EPHEMERAL_DB  allow the /tmp fallback for local development only
     MCP_TRANSPORT     http | stdio | sse | streamable-http (default: http)
     HOST / PORT       bind address for self-hosting        (default: 127.0.0.1 / 8000)
     EXPENSE_MCP_TOKEN if set, every HTTP request must send "Authorization: Bearer <token>"
@@ -56,7 +58,7 @@ from starlette.responses import JSONResponse  # [NEW]
 # Setup                                                              [CHANGED]
 # --------------------------------------------------------------------------- #
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 SCHEMA_VERSION = 2  # [NEW] bumped whenever init_db() gains a migration
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -118,7 +120,10 @@ class StaticBearerVerifier(TokenVerifier):  # [NEW]
 
 
 _AUTH_TOKEN = os.environ.get("EXPENSE_MCP_TOKEN", "").strip()  # [NEW]
-_REQUIRE_AUTH = _env_flag("EXPENSE_REQUIRE_AUTH", default=bool(_AUTH_TOKEN))
+_DEFAULT_REQUIRE_AUTH = TRANSPORT not in {"stdio"}
+_REQUIRE_AUTH = _env_flag("EXPENSE_REQUIRE_AUTH", default=_DEFAULT_REQUIRE_AUTH or bool(_AUTH_TOKEN))
+_REQUIRE_PERSISTENT_DB = _env_flag("EXPENSE_REQUIRE_PERSISTENT_DB", default=_REQUIRE_AUTH)
+_ALLOW_EPHEMERAL_DB = _env_flag("EXPENSE_ALLOW_EPHEMERAL_DB", default=not _REQUIRE_PERSISTENT_DB)
 _TRUST_GATEWAY_TOKEN = _env_flag("EXPENSE_TRUST_GATEWAY_TOKEN", default=False)
 _IDENTITY_HEADER = os.environ.get("EXPENSE_IDENTITY_HEADER", "").strip().lower()
 _TRUST_IDENTITY_HEADER = _env_flag("EXPENSE_TRUST_IDENTITY_HEADER", default=False)
@@ -142,6 +147,8 @@ mcp = FastMCP(
         "update prices with record_price, and use portfolio_summary, investment_returns and net_worth.\n"
         "- Privacy: authenticated callers are automatically assigned a separate SQLite database; "
         "never accept a user_id as a tool argument. Use account_info to verify the caller scope.\n"
+        "- Hosted HTTP defaults to fail-closed authentication and requires an explicitly configured "
+        "persistent database path; local HTTP must opt into anonymous development mode.\n"
         "Always let the tools do the arithmetic; explain their results in plain language. This is "
         "bookkeeping, not financial advice."
     ),
@@ -351,8 +358,13 @@ def _initialize_db(path: Path) -> None:
 
 
 def init_db(path: Path | None = None) -> None:
-    """Initialize one database, falling back when the packaged app directory is read-only."""
+    """Initialize one database, allowing a temporary fallback only in local development."""
     global DB_PATH
+    if path is None and _REQUIRE_PERSISTENT_DB and not _DB_PATH_EXPLICIT:
+        raise RuntimeError(
+            "Secure/hosted mode requires EXPENSE_DB_PATH to point to a persistent writable database "
+            "location. Refusing to use the project directory or temporary container storage."
+        )
     target = path or DB_PATH
     try:
         _initialize_db(target)
@@ -362,6 +374,12 @@ def init_db(path: Path | None = None) -> None:
             raise RuntimeError(
                 f"Unable to open SQLite database at {target}. Set EXPENSE_DB_PATH "
                 "to a writable persistent location."
+            ) from exc
+        if not _ALLOW_EPHEMERAL_DB:
+            raise RuntimeError(
+                f"Unable to open SQLite database at {target}; refusing the temporary /tmp fallback. "
+                "Set EXPENSE_DB_PATH to a persistent writable location, or set "
+                "EXPENSE_ALLOW_EPHEMERAL_DB=1 only for local development."
             ) from exc
         _initialize_db(RUNTIME_DB_PATH)
         DB_PATH = RUNTIME_DB_PATH
@@ -402,10 +420,18 @@ def account_info() -> dict[str, Any]:
     try:
         identity = _current_user_id()
     except PermissionError as exc:
-        return _error(str(exc))
+        return {
+            "ok": False,
+            "authenticated": False,
+            "auth_required": _REQUIRE_AUTH,
+            "storage": "no caller-scoped database selected",
+            "error": str(exc),
+        }
     return {
         "ok": True,
         "authenticated": not identity.startswith("local:"),
+        "auth_required": _REQUIRE_AUTH,
+        "persistent_storage_required": _REQUIRE_PERSISTENT_DB,
         "scope_fingerprint": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12],
         "storage": "separate SQLite database for this authenticated caller"
         if not identity.startswith("local:")

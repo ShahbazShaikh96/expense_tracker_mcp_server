@@ -11,6 +11,8 @@ from datetime import date, timedelta
 # --- Build a *v1* database first, to prove the v2 migration keeps existing data -------------
 TMP = tempfile.mkdtemp()
 os.environ["EXPENSE_DB_PATH"] = os.path.join(TMP, "test.db")
+os.environ["EXPENSE_REQUIRE_AUTH"] = "0"
+os.environ["EXPENSE_REQUIRE_PERSISTENT_DB"] = "0"
 _c = sqlite3.connect(os.environ["EXPENSE_DB_PATH"])
 _c.executescript("""
 CREATE TABLE expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'expense'

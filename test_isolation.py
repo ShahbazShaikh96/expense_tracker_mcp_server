@@ -11,6 +11,7 @@ from pathlib import Path
 
 os.environ["EXPENSE_DB_PATH"] = str(Path(tempfile.mkdtemp()) / "base.db")
 os.environ["EXPENSE_REQUIRE_AUTH"] = "1"
+os.environ["EXPENSE_REQUIRE_PERSISTENT_DB"] = "0"
 
 import main  # noqa: E402
 from fastmcp.server.auth import AccessToken  # noqa: E402

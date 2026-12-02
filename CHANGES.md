@@ -1,3 +1,16 @@
+# What changed in v2.2
+
+## Secure hosted defaults
+
+- HTTP deployments now require an authenticated caller by default; local stdio keeps the operating-system trust
+  boundary and remains unauthenticated by default.
+- `account_info` now clearly reports when no caller-scoped database can be selected instead of implying that a
+  local database is safe to use for a hosted caller.
+- Secure/hosted mode now requires an explicit `EXPENSE_DB_PATH` and refuses the temporary `/tmp` fallback unless
+  `EXPENSE_ALLOW_EPHEMERAL_DB=1` is explicitly enabled for local development.
+- Added `.env.example`, `test_auth_guard.py`, and deployment instructions that separate authentication from
+  durable storage. Authentication alone does not make a SQLite file survive container replacement.
+
 # What changed in v2.0
 
 `main.py` grew from 6 tools to **29 tools, 3 prompts and 1 resource**. Everything from v1 still works

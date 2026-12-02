@@ -45,31 +45,37 @@ and no tool accepts a caller-supplied `user_id`.
 uv sync
 uv run test_smoke.py                         # full self-test (uses a temp database)
 uv run test_isolation.py                     # verifies Alice and Bob cannot share records
-uv run fastmcp inspect main.py:mcp           # what a host like FastMCP Gateway will see
-uv run fastmcp dev inspector main.py         # opens MCP Inspector
+uv run test_auth_guard.py                    # verifies hosted-style requests fail closed without identity
+EXPENSE_REQUIRE_AUTH=0 EXPENSE_REQUIRE_PERSISTENT_DB=0 uv run fastmcp inspect main.py:mcp
+EXPENSE_REQUIRE_AUTH=0 EXPENSE_REQUIRE_PERSISTENT_DB=0 uv run fastmcp dev inspector main.py
 ```
 
 ## Run it
 | Mode | Command | Endpoint |
 |---|---|---|
-| HTTP (default) | `uv run main.py` | `http://127.0.0.1:8000/mcp` (health: `/health`) |
+| HTTP (local development) | `EXPENSE_REQUIRE_AUTH=0 EXPENSE_REQUIRE_PERSISTENT_DB=0 uv run main.py` | `http://127.0.0.1:8000/mcp` (health: `/health`) |
 | stdio | `MCP_TRANSPORT=stdio uv run main.py` | for Claude Desktop |
 
 Environment variables:
 
 - `EXPENSE_DB_PATH`: base database path. Relative values are anchored to this project directory.
-- `EXPENSE_REQUIRE_AUTH=1`: refuse tool access when no caller identity is available.
+- `EXPENSE_REQUIRE_AUTH`: require a caller identity. It defaults to `1` for HTTP and `0` for stdio.
 - `EXPENSE_TRUST_GATEWAY_TOKEN=1`: when the Gateway forwards the authenticated bearer token, use its
   stable `sub`/identity claim to choose the caller's database. Enable this only behind a trusted Gateway.
 - `EXPENSE_IDENTITY_HEADER` plus `EXPENSE_TRUST_IDENTITY_HEADER=1`: alternative for a trusted proxy that
   forwards a verified user ID in a header.
+- `EXPENSE_REQUIRE_PERSISTENT_DB`: in secure/hosted mode, require an explicit `EXPENSE_DB_PATH` instead of
+  silently using project or temporary container storage. It defaults to the value of `EXPENSE_REQUIRE_AUTH`.
+- `EXPENSE_ALLOW_EPHEMERAL_DB=1`: local-development escape hatch for the `/tmp` fallback. Never enable this
+  for real hosted financial data.
 - `MCP_TRANSPORT`, `HOST`, `PORT`: local server transport settings.
 - `EXPENSE_MCP_TOKEN`: optional single-owner bearer token for self-hosted HTTP; do not use it as a
   multi-user authentication scheme.
 
 Local stdio uses the local project database because the operating system protects the spawned process.
-Hosted HTTP should set `EXPENSE_REQUIRE_AUTH=1`; if the request has no usable identity, the server fails
-closed instead of placing different callers in one shared `expenses.db`.
+Local HTTP must explicitly opt into anonymous development mode with `EXPENSE_REQUIRE_AUTH=0`.
+Hosted HTTP defaults to fail-closed authentication; if the request has no usable identity, the server refuses
+to select a database instead of placing different callers in one shared `expenses.db`.
 
 ## Connect to Claude Desktop (local, stdio)
 Edit `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/`, Windows: `%APPDATA%\Claude\`):
@@ -95,21 +101,25 @@ Fully quit and reopen Claude Desktop. (`"env": {"MCP_TRANSPORT": "stdio"}` is re
    ```text
    EXPENSE_REQUIRE_AUTH=1
    EXPENSE_TRUST_GATEWAY_TOKEN=1
+   EXPENSE_REQUIRE_PERSISTENT_DB=1
+   EXPENSE_DB_PATH=/path/to/a/persistent/mount/expenses.db
    ```
 
    The second setting is used only to derive a partition key from a token already authenticated by the
    Gateway. If your Gateway configuration forwards a verified identity header instead, use that header's
    documented name with `EXPENSE_IDENTITY_HEADER` and `EXPENSE_TRUST_IDENTITY_HEADER=1` instead.
+   `EXPENSE_DB_PATH` must be a genuinely persistent writable mount or a durable database adapter; do not use
+   `/tmp` or the checked-out `/app` directory.
 4. Deploy. The URL will look like `https://<name>.fastmcp.app/mcp`; use the connection snippets it shows.
-   Call `account_info` first. It must report `authenticated: true` and a stable scope fingerprint.
+   Call `account_info` first. It must report `authenticated: true`, `auth_required: true`,
+   `persistent_storage_required: true`, and a stable scope fingerprint.
 
 ### Why the attached `unable to open database file` error happened
 
-Gateway runs the checked-out repository under `/app`; that application directory may be read-only. The server
-now anchors local relative paths to the project directory and, when the implicit default cannot be opened,
-falls back to `/tmp/expense-tracker-mcp/expenses.db`. An explicitly configured `EXPENSE_DB_PATH` must point to
-a writable path, otherwise startup returns a clear configuration error. `/tmp` is runtime storage, not durable
-storage.
+Gateway runs the checked-out repository under `/app`; that application directory may be read-only. Secure/hosted
+mode now refuses to start without an explicit `EXPENSE_DB_PATH` and refuses the `/tmp` fallback by default.
+This is intentional: `/tmp` is runtime storage, not durable storage. Use a documented persistent mount or move
+the application data to a hosted database such as PostgreSQL before accepting real records.
 
 ### Authentication and privacy
 
@@ -123,10 +133,10 @@ Do not remove the authentication settings or add a `user_id` argument to tools. 
 spoofable. If `account_info` cannot report an authenticated scope, fix the Gateway identity forwarding before
 allowing other users to connect.
 
-⚠️ **Hosted durability:** SQLite files on a managed container may not survive redeploys or scale-to-zero.
-Test this explicitly (add a record, redeploy, check it). If the file is not persistent, use a host with a
-persistent volume or move storage to a hosted database. Use `export_csv` for backups. The local `expenses.db`
-is intentionally not in Git, so Gateway starts with a new database per caller.
+⚠️ **Hosted durability:** Authentication and persistence are separate problems. A stable authenticated scope
+does not make a container filesystem durable. SQLite files on a managed container may not survive redeploys or
+scale-to-zero. Use a documented persistent volume or move storage to a hosted database. Use `export_csv` for
+backups. The local `expenses.db` is intentionally not in Git.
 
 ## Try it
 - "Set a food budget of 8000 and an overall budget of 40000."
@@ -140,8 +150,12 @@ is intentionally not in Git, so Gateway starts with a new database per caller.
 - Claude Desktop can't connect after upgrading: add the `MCP_TRANSPORT=stdio` env (above).
 - Never `print()` to stdout in stdio mode; stdout is the protocol channel.
 - Gateway reports `unable to open database file`: remove an invalid `EXPENSE_DB_PATH` or point it at a writable
-  persistent mount; the implicit default now falls back to `/tmp` when the packaged app directory is read-only.
-- Gateway reports no authenticated identity: confirm Gateway authentication is enabled, set the two Gateway
-  environment variables above, redeploy, and call `account_info` again.
+  persistent mount; secure mode intentionally refuses the implicit `/tmp` fallback.
+- `account_info` reports `authenticated: false`: confirm the Gateway authentication toggle and the two identity
+  variables above, redeploy the latest commit, reconnect Claude, and call `account_info` again. If it still fails,
+  Gateway is not forwarding a usable token or verified identity header to the server; do not add a caller-supplied
+  `user_id`.
+- Gateway reports that a persistent path is required: configure a real persistent mount or migrate the database
+  to a hosted PostgreSQL service before continuing.
 - Reset local data: stop the server and delete `expenses.db`. Logs (macOS): `~/Library/Logs/Claude/mcp*.log`.
 - This is bookkeeping, not financial advice.

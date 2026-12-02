@@ -15,6 +15,7 @@ ENV/
 .env.*
 *.env
 .envrc
+!.env.example
 .direnv/
 
 # Credentials and private keys

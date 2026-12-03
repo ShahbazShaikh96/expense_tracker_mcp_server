@@ -1,6 +1,10 @@
-"""Personal Finance Tracker — MCP server (FastMCP + SQLite). v2.2
+"""Personal Finance Tracker — MCP server (FastMCP + SQLite/PostgreSQL). v2.3
 
 Expenses + credits  ➜  budgets  ➜  monthly analysis  ➜  recurring items  ➜  investments.
+
+SQLite remains the default for local Claude Desktop use. Set ``DATABASE_URL`` in a hosted
+deployment to use PostgreSQL for durable shared storage; each authenticated caller receives a
+separate PostgreSQL schema.
 
 Run locally over HTTP:              EXPENSE_REQUIRE_AUTH=0 EXPENSE_REQUIRE_PERSISTENT_DB=0 uv run main.py
 Run over stdio (Claude Desktop):   MCP_TRANSPORT=stdio uv run main.py
@@ -12,6 +16,7 @@ object and serves it over HTTP itself, so the ``__main__`` block at the bottom i
 
 Environment variables (all optional)
     EXPENSE_DB_PATH   base SQLite file/path (relative paths are project-relative)
+    DATABASE_URL      optional PostgreSQL connection URL for hosted durable storage
     EXPENSE_REQUIRE_AUTH  require a caller identity; defaults to true for HTTP and false for stdio
     EXPENSE_TRUST_GATEWAY_TOKEN  use a Gateway-forwarded bearer token as identity
     EXPENSE_IDENTITY_HEADER  optional trusted proxy header containing the user ID
@@ -58,12 +63,13 @@ from starlette.responses import JSONResponse  # [NEW]
 # Setup                                                              [CHANGED]
 # --------------------------------------------------------------------------- #
 
-APP_VERSION = "2.2.0"
-SCHEMA_VERSION = 2  # [NEW] bumped whenever init_db() gains a migration
+APP_VERSION = "2.3.0"
+SCHEMA_VERSION = 2  # SQLite schema remains v2; PostgreSQL creates the equivalent schema on first use.
 
 PROJECT_DIR = Path(__file__).resolve().parent
 _configured_db_path = os.environ.get("EXPENSE_DB_PATH", "").strip()
 _DB_PATH_EXPLICIT = bool(_configured_db_path)
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
 
 def _resolve_db_path(raw: str) -> Path:
@@ -122,13 +128,16 @@ class StaticBearerVerifier(TokenVerifier):  # [NEW]
 _AUTH_TOKEN = os.environ.get("EXPENSE_MCP_TOKEN", "").strip()  # [NEW]
 _DEFAULT_REQUIRE_AUTH = TRANSPORT not in {"stdio"}
 _REQUIRE_AUTH = _env_flag("EXPENSE_REQUIRE_AUTH", default=_DEFAULT_REQUIRE_AUTH or bool(_AUTH_TOKEN))
-_REQUIRE_PERSISTENT_DB = _env_flag("EXPENSE_REQUIRE_PERSISTENT_DB", default=_REQUIRE_AUTH)
+_REQUIRE_PERSISTENT_DB = _env_flag(
+    "EXPENSE_REQUIRE_PERSISTENT_DB", default=_REQUIRE_AUTH and not bool(DATABASE_URL)
+)
 _ALLOW_EPHEMERAL_DB = _env_flag("EXPENSE_ALLOW_EPHEMERAL_DB", default=not _REQUIRE_PERSISTENT_DB)
 _TRUST_GATEWAY_TOKEN = _env_flag("EXPENSE_TRUST_GATEWAY_TOKEN", default=False)
 _IDENTITY_HEADER = os.environ.get("EXPENSE_IDENTITY_HEADER", "").strip().lower()
 _TRUST_IDENTITY_HEADER = _env_flag("EXPENSE_TRUST_IDENTITY_HEADER", default=False)
 _LOCAL_USER_ID = os.environ.get("EXPENSE_LOCAL_USER_ID", "local-owner").strip() or "local-owner"
 _INITIALIZED_DATABASES: set[Path] = set()
+_INITIALIZED_POSTGRES_SCHEMAS: set[str] = set()
 _DB_INIT_LOCK = threading.Lock()
 
 mcp = FastMCP(
@@ -145,10 +154,12 @@ mcp = FastMCP(
         "- Recurring items (rent, subscriptions, salary): add_recurring, then apply_recurring each month.\n"
         "- Investments are NOT expenses: log them with add_investment_transaction / record_dividend, "
         "update prices with record_price, and use portfolio_summary, investment_returns and net_worth.\n"
-        "- Privacy: authenticated callers are automatically assigned a separate SQLite database; "
+        "- Privacy: authenticated callers are automatically assigned a separate SQLite database, or "
+        "a separate PostgreSQL schema when DATABASE_URL is configured; "
         "never accept a user_id as a tool argument. Use account_info to verify the caller scope.\n"
         "- Hosted HTTP defaults to fail-closed authentication and requires an explicitly configured "
-        "persistent database path; local HTTP must opt into anonymous development mode.\n"
+        "persistent database (DATABASE_URL for PostgreSQL, or EXPENSE_DB_PATH for SQLite); local HTTP "
+        "must opt into anonymous development mode.\n"
         "Always let the tools do the arithmetic; explain their results in plain language. This is "
         "bookkeeping, not financial advice."
     ),
@@ -225,9 +236,10 @@ def _identity_from_gateway_request() -> str | None:
         value = claims.get(claim)
         if value is not None and str(value).strip():
             return f"gateway:{claim}:{str(value).strip()}"
-    # Opaque tokens are still isolated; a later refresh may create a new
-    # partition, but it cannot expose another caller's records.
-    return f"gateway-token:{hashlib.sha256(raw_token.encode()).hexdigest()}"
+    # Do not hash an opaque access token as a user ID: OAuth refresh/rotation
+    # would create a brand-new schema and make the user's records appear to
+    # disappear. Require a stable subject claim or a verified identity header.
+    return None
 
 
 def _current_user_id() -> str:
@@ -238,8 +250,9 @@ def _current_user_id() -> str:
     if _REQUIRE_AUTH:
         raise PermissionError(
             "No authenticated user identity was available. Enable FastMCP Gateway "
-            "authentication and configure EXPENSE_TRUST_GATEWAY_TOKEN=1, or set "
-            "EXPENSE_IDENTITY_HEADER plus EXPENSE_TRUST_IDENTITY_HEADER=1."
+            "authentication and configure EXPENSE_TRUST_GATEWAY_TOKEN=1 with a stable "
+            "subject claim, or set EXPENSE_IDENTITY_HEADER plus "
+            "EXPENSE_TRUST_IDENTITY_HEADER=1."
         )
     return f"local:{_LOCAL_USER_ID}"
 
@@ -251,6 +264,225 @@ def _active_db_path() -> Path:
         return DB_PATH
     digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:32]
     return DB_PATH.parent / "users" / f"user-{digest}.db"
+
+
+class _HybridRow(dict[str, Any]):
+    """A mapping row that also supports SQLite-style numeric indexes.
+
+    The existing application uses both ``row["column"]`` and ``row[0]`` in a
+    few read-only aggregate queries. PostgreSQL's dictionary rows are wrapped
+    this way so the SQLite and PostgreSQL backends expose the same small API to
+    the tool code.
+    """
+
+    def __getitem__(self, key: str | int) -> Any:
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _hybrid_row(row: Any) -> _HybridRow | None:
+    """Convert a PostgreSQL dictionary row to the compatibility row type."""
+    if row is None:
+        return None
+    if isinstance(row, _HybridRow):
+        return row
+    return _HybridRow(row)
+
+
+class _PostgresCursor:
+    """Small cursor adapter with qmark-compatible reads and ``lastrowid``."""
+
+    def __init__(self, cursor: Any, *, returning_id: bool = False) -> None:
+        self._cursor = cursor
+        self._returning_row = _hybrid_row(cursor.fetchone()) if returning_id else None
+        self._returning_pending = self._returning_row is not None
+
+    @property
+    def rowcount(self) -> int:
+        return self._cursor.rowcount
+
+    @property
+    def lastrowid(self) -> int | None:
+        """Return the ID collected by an INSERT ... RETURNING id query."""
+        return self._returning_row["id"] if self._returning_row else None
+
+    def fetchone(self) -> _HybridRow | None:
+        if self._returning_pending:
+            self._returning_pending = False
+            return self._returning_row
+        return _hybrid_row(self._cursor.fetchone())
+
+    def fetchall(self) -> list[_HybridRow]:
+        rows: list[_HybridRow] = []
+        if self._returning_pending:
+            self._returning_pending = False
+            if self._returning_row is not None:
+                rows.append(self._returning_row)
+        rows.extend(row for row in (_hybrid_row(r) for r in self._cursor.fetchall()) if row is not None)
+        return rows
+
+    def __iter__(self) -> Iterator[_HybridRow]:
+        while True:
+            row = self.fetchone()
+            if row is None:
+                return
+            yield row
+
+
+def _qmark_to_pyformat(sql: str) -> str:
+    """Translate the app's safe ``?`` placeholders to psycopg's ``%s`` style."""
+    return sql.replace("?", "%s")
+
+
+class _PostgresConnection:
+    """Connection adapter that lets existing parameterized SQL run on PostgreSQL."""
+
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+
+    def execute(self, sql: str, params: Any = ()) -> _PostgresCursor:
+        statement = _qmark_to_pyformat(sql)
+        cursor = self.raw.cursor()
+        cursor.execute(statement, params if params else None)
+        return _PostgresCursor(cursor, returning_id="RETURNING ID" in statement.upper())
+
+
+def _postgres_schema_name(identity: str) -> str:
+    """Return a safe, deterministic schema name without exposing the identity."""
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+    return f"user_{digest}"
+
+
+def _initialize_postgres_schema(conn: _PostgresConnection) -> None:
+    """Create the caller's PostgreSQL schema, tables and indexes idempotently."""
+    statements = [
+        """
+        CREATE TABLE IF NOT EXISTS recurring (
+            id             INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            kind           TEXT    NOT NULL CHECK (kind IN ('expense', 'credit')),
+            amount_cents   INTEGER NOT NULL CHECK (amount_cents > 0),
+            category       TEXT    NOT NULL,
+            description    TEXT    NOT NULL DEFAULT '',
+            payment_method TEXT    NOT NULL DEFAULT '',
+            day_of_month   INTEGER NOT NULL CHECK (day_of_month BETWEEN 1 AND 31),
+            start_month    TEXT    NOT NULL,
+            end_month      TEXT
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS expenses (
+            id             INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            kind           TEXT    NOT NULL DEFAULT 'expense'
+                           CHECK (kind IN ('expense', 'credit')),
+            amount_cents   INTEGER NOT NULL CHECK (amount_cents > 0),
+            category       TEXT    NOT NULL,
+            description    TEXT    NOT NULL DEFAULT '',
+            payment_method TEXT    NOT NULL DEFAULT '',
+            date           TEXT    NOT NULL,
+            created_at     TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP::text,
+            recurring_id   INTEGER REFERENCES recurring(id) ON DELETE SET NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(date)",
+        "CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(category)",
+        "CREATE INDEX IF NOT EXISTS idx_expenses_kind ON expenses(kind)",
+        "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS recurring_id INTEGER "
+        "REFERENCES recurring(id) ON DELETE SET NULL",
+        "CREATE INDEX IF NOT EXISTS idx_expenses_recurring ON expenses(recurring_id)",
+        """
+        CREATE TABLE IF NOT EXISTS budgets (
+            category    TEXT    NOT NULL,
+            month       TEXT    NOT NULL DEFAULT '',
+            limit_cents INTEGER NOT NULL CHECK (limit_cents > 0),
+            PRIMARY KEY (category, month)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS assets (
+            id         INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            name       TEXT NOT NULL,
+            symbol     TEXT NOT NULL DEFAULT '',
+            asset_type TEXT NOT NULL DEFAULT 'stock'
+        )
+        """,
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_name_nocase ON assets (LOWER(name))",
+        """
+        CREATE TABLE IF NOT EXISTS investment_transactions (
+            id           INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            asset_id     INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+            type         TEXT    NOT NULL CHECK (type IN ('buy', 'sell', 'dividend')),
+            units        TEXT    NOT NULL DEFAULT '0',
+            price        TEXT    NOT NULL DEFAULT '0',
+            fees_cents   INTEGER NOT NULL DEFAULT 0 CHECK (fees_cents >= 0),
+            amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+            date         TEXT    NOT NULL,
+            note         TEXT    NOT NULL DEFAULT '',
+            created_at   TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP::text
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_invtx_asset_date ON investment_transactions(asset_id, date)",
+        """
+        CREATE TABLE IF NOT EXISTS prices (
+            asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+            date     TEXT    NOT NULL,
+            price    TEXT    NOT NULL,
+            PRIMARY KEY (asset_id, date)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS schema_meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """,
+        (
+            "INSERT INTO schema_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        ),
+    ]
+    for statement in statements[:-1]:
+        conn.execute(statement)
+    conn.execute(statements[-1], ("schema_version", str(SCHEMA_VERSION)))
+
+
+@contextmanager
+def _postgres_connection(identity: str) -> Iterator[_PostgresConnection]:
+    """Open PostgreSQL, select the caller schema, and commit one tool call safely."""
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+    except ImportError as exc:  # pragma: no cover - exercised only in misconfigured deployments
+        raise RuntimeError(
+            "PostgreSQL support is enabled by DATABASE_URL, but psycopg is not installed. "
+            "Run `uv sync` or deploy the latest lockfile."
+        ) from exc
+
+    raw = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    conn = _PostgresConnection(raw)
+    schema = _postgres_schema_name(identity)
+    try:
+        # The schema name is derived from a SHA-256 digest, never from raw user input.
+        conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+        conn.execute("SELECT set_config('search_path', ?, false)", (f'"{schema}", public',))
+        if schema not in _INITIALIZED_POSTGRES_SCHEMAS:
+            with _DB_INIT_LOCK:
+                if schema not in _INITIALIZED_POSTGRES_SCHEMAS:
+                    _initialize_postgres_schema(conn)
+                    raw.commit()
+                    _INITIALIZED_POSTGRES_SCHEMAS.add(schema)
+        yield conn
+        raw.commit()
+    except Exception:
+        raw.rollback()
+        raise
+    finally:
+        raw.close()
+
+
+def _insert_sql(sql: str) -> str:
+    """Add PostgreSQL's ID-returning clause only when the hosted backend is active."""
+    return f"{sql} RETURNING id" if DATABASE_URL else sql
 
 
 @contextmanager
@@ -360,6 +592,11 @@ def _initialize_db(path: Path) -> None:
 def init_db(path: Path | None = None) -> None:
     """Initialize one database, allowing a temporary fallback only in local development."""
     global DB_PATH
+    if DATABASE_URL:
+        raise RuntimeError(
+            "DATABASE_URL is configured, so PostgreSQL schemas are initialized per authenticated "
+            "caller when a tool runs; init_db() is only for the SQLite backend."
+        )
     if path is None and _REQUIRE_PERSISTENT_DB and not _DB_PATH_EXPLICIT:
         raise RuntimeError(
             "Secure/hosted mode requires EXPENSE_DB_PATH to point to a persistent writable database "
@@ -388,8 +625,14 @@ def init_db(path: Path | None = None) -> None:
 
 
 @contextmanager
-def get_db() -> Iterator[sqlite3.Connection]:
-    """Open the current caller's database, committing or rolling back safely."""
+def get_db() -> Iterator[Any]:
+    """Open the current caller's SQLite file or PostgreSQL schema safely."""
+    if DATABASE_URL:
+        identity = _current_user_id()
+        with _postgres_connection(identity) as conn:
+            yield conn
+        return
+
     path = _active_db_path()
     if path not in _INITIALIZED_DATABASES:
         with _DB_INIT_LOCK:
@@ -399,7 +642,8 @@ def get_db() -> Iterator[sqlite3.Connection]:
         yield conn
 
 
-init_db()
+if not DATABASE_URL:
+    init_db()
 
 # --------------------------------------------------------------------------- #
 # Helpers
@@ -432,10 +676,17 @@ def account_info() -> dict[str, Any]:
         "authenticated": not identity.startswith("local:"),
         "auth_required": _REQUIRE_AUTH,
         "persistent_storage_required": _REQUIRE_PERSISTENT_DB,
+        "database_backend": "postgresql" if DATABASE_URL else "sqlite",
         "scope_fingerprint": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12],
-        "storage": "separate SQLite database for this authenticated caller"
-        if not identity.startswith("local:")
-        else "local project SQLite database",
+        "storage": (
+            "separate PostgreSQL schema for this authenticated caller"
+            if DATABASE_URL and not identity.startswith("local:")
+            else "shared PostgreSQL schema for local development"
+            if DATABASE_URL
+            else "separate SQLite database for this authenticated caller"
+            if not identity.startswith("local:")
+            else "local project SQLite database"
+        ),
     }
 
 
@@ -520,8 +771,10 @@ def _insert(kind: Kind, amount, category, description, payment_method, on_date) 
         return _error(str(exc))
     with get_db() as conn:
         cur = conn.execute(
-            "INSERT INTO expenses (kind, amount_cents, category, description, payment_method, date) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            _insert_sql(
+                "INSERT INTO expenses (kind, amount_cents, category, description, payment_method, date) "
+                "VALUES (?, ?, ?, ?, ?, ?)"
+            ),
             (kind, cents, cat, description.strip(), payment_method.strip().lower(), day),
         )
         row = _fetch(conn, cur.lastrowid)
@@ -612,6 +865,13 @@ def _spent_by_category(conn: sqlite3.Connection, start: str, end: str) -> dict[s
             (start, end),
         )
     }
+
+
+def _weekday_part_sql() -> str:
+    """Return the backend-specific expression used by the monthly report."""
+    if DATABASE_URL:
+        return "CASE WHEN EXTRACT(DOW FROM date::date) IN (0, 6) THEN 'weekend' ELSE 'weekday' END"
+    return "CASE WHEN strftime('%w', date) IN ('0','6') THEN 'weekend' ELSE 'weekday' END"
 
 
 def _pct(part: float, whole: float) -> float | None:
@@ -732,7 +992,7 @@ def _find_asset(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
     if not key:
         return None
     return conn.execute(
-        "SELECT * FROM assets WHERE name = ? COLLATE NOCASE OR (symbol != '' AND symbol = ? COLLATE NOCASE)",
+        "SELECT * FROM assets WHERE LOWER(name) = LOWER(?) OR (symbol != '' AND LOWER(symbol) = LOWER(?))",
         (key, key),
     ).fetchone()
 
@@ -755,7 +1015,7 @@ def _money(x: Decimal | int) -> float:
 
 def _positions(conn: sqlite3.Connection, asset_id: int | None = None) -> list[dict[str, Any]]:
     """Every asset with its replayed position and valuation (internal; amounts in cents)."""
-    sql = "SELECT * FROM assets" + (" WHERE id = ?" if asset_id else "") + " ORDER BY name COLLATE NOCASE"
+    sql = "SELECT * FROM assets" + (" WHERE id = ?" if asset_id else "") + " ORDER BY LOWER(name)"
     out = []
     for a in conn.execute(sql, (asset_id,) if asset_id else ()).fetchall():
         txs = _asset_txs(conn, a["id"])
@@ -1183,7 +1443,7 @@ def monthly_report(month: str | None = None) -> dict[str, Any]:
         parts = {
             r["part"]: (r["t"], r["n"])
             for r in conn.execute(
-                "SELECT CASE WHEN strftime('%w', date) IN ('0','6') THEN 'weekend' ELSE 'weekday' END AS part, "
+                f"SELECT {_weekday_part_sql()} AS part, "
                 "SUM(amount_cents) AS t, COUNT(*) AS n FROM expenses "
                 "WHERE kind = 'expense' AND date >= ? AND date <= ? GROUP BY part", (m["start"], m["end"])
             )
@@ -1406,8 +1666,10 @@ def add_recurring(
         return _error("end_month must not be before start_month.")
     with get_db() as conn:
         cur = conn.execute(
-            "INSERT INTO recurring (kind, amount_cents, category, description, payment_method, "
-            "day_of_month, start_month, end_month) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            _insert_sql(
+                "INSERT INTO recurring (kind, amount_cents, category, description, payment_method, "
+                "day_of_month, start_month, end_month) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
             (kind, cents, cat, description.strip(), payment_method.strip().lower(), day_of_month, start, end),
         )
     return {"ok": True, "message": "Recurring rule saved. Run apply_recurring to book it.",
@@ -1476,8 +1738,10 @@ def apply_recurring(month: str | None = None) -> dict[str, Any]:
                 already += 1
                 continue
             cur = conn.execute(
-                "INSERT INTO expenses (kind, amount_cents, category, description, payment_method, date, recurring_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                _insert_sql(
+                    "INSERT INTO expenses (kind, amount_cents, category, description, payment_method, date, recurring_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)"
+                ),
                 (r["kind"], r["amount_cents"], r["category"], r["description"], r["payment_method"], when, r["id"]),
             )
             created.append(_row(_fetch(conn, cur.lastrowid)))
@@ -1546,14 +1810,18 @@ def add_investment_transaction(
             name = asset.strip()
             if not name:
                 return _error("Asset name cannot be empty.")
-            cur = conn.execute("INSERT INTO assets (name, symbol, asset_type) VALUES (?, ?, ?)",
-                               (name, symbol.strip().upper(), asset_type))
+            cur = conn.execute(
+                _insert_sql("INSERT INTO assets (name, symbol, asset_type) VALUES (?, ?, ?)"),
+                (name, symbol.strip().upper(), asset_type),
+            )
             asset_id = cur.lastrowid
         else:
             asset_id = row["id"]
         cur = conn.execute(
-            "INSERT INTO investment_transactions (asset_id, type, units, price, fees_cents, amount_cents, date, note) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            _insert_sql(
+                "INSERT INTO investment_transactions (asset_id, type, units, price, fees_cents, amount_cents, date, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
             (asset_id, side, str(u), str(p), fee, amount, day, note.strip()),
         )
         pos = _positions(conn, asset_id)[0]
@@ -1592,8 +1860,11 @@ def record_dividend(asset: str, amount: float, date: str | None = None, note: st
         if row is None:
             return _error(f"No asset named '{asset}'.")
         cur = conn.execute(
-            "INSERT INTO investment_transactions (asset_id, type, units, price, fees_cents, amount_cents, date, note) "
-            "VALUES (?, 'dividend', '0', '0', 0, ?, ?, ?)", (row["id"], cents, day, note.strip()),
+            _insert_sql(
+                "INSERT INTO investment_transactions (asset_id, type, units, price, fees_cents, amount_cents, date, note) "
+                "VALUES (?, 'dividend', '0', '0', 0, ?, ?, ?)"
+            ),
+            (row["id"], cents, day, note.strip()),
         )
     return {"ok": True, "message": "Dividend recorded.",
             "transaction": {"id": cur.lastrowid, "asset": row["name"], "amount": cents / 100, "date": day}}
@@ -1885,9 +2156,14 @@ def export_csv(
 def backup_database() -> dict[str, Any]:
     """Make a consistent snapshot of the database in a `backups/` folder next to it (keeps the newest 10).
 
-    Note: this saves on the machine running the server. On a hosted deployment that disk may be
-    temporary; use export_csv to take a copy of your data with you.
+    Note: SQLite snapshots are local files. When DATABASE_URL is configured, PostgreSQL backups
+    belong to the database provider; use export_csv for a portable application-level copy.
     """
+    if DATABASE_URL:
+        return _error(
+            "backup_database is a SQLite file snapshot and is not used for PostgreSQL. "
+            "Use export_csv for a portable copy and enable backups in your PostgreSQL provider."
+        )
     try:
         active_path = _active_db_path()
         folder = active_path.parent / "backups"
@@ -1966,8 +2242,19 @@ async def health(request: Request) -> JSONResponse:
     try:
         # Liveness must not depend on a caller identity; Gateway health checks are
         # commonly unauthenticated. Tool calls still use the caller's partition.
-        with _connection(DB_PATH) as conn:
-            conn.execute("SELECT 1").fetchone()
+        if DATABASE_URL:
+            try:
+                import psycopg
+            except ImportError as exc:  # pragma: no cover
+                raise RuntimeError("psycopg is required when DATABASE_URL is configured") from exc
+            raw = psycopg.connect(DATABASE_URL)
+            try:
+                raw.execute("SELECT 1").fetchone()
+            finally:
+                raw.close()
+        else:
+            with _connection(DB_PATH) as conn:
+                conn.execute("SELECT 1").fetchone()
         return JSONResponse({"status": "ok", "version": APP_VERSION, "schema": SCHEMA_VERSION})
     except Exception as exc:  # pragma: no cover
         return JSONResponse({"status": "error", "detail": str(exc)}, status_code=503)

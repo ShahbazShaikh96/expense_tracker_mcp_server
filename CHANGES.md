@@ -1,3 +1,20 @@
+# What changed in v2.3
+
+## PostgreSQL hosted storage
+
+- Added optional `DATABASE_URL` support using `psycopg[binary]`.
+- Local Claude Desktop keeps using the existing SQLite file; no migration is required for local use.
+- Hosted requests use one PostgreSQL schema per authenticated caller. The schema name is derived from a
+  one-way SHA-256 fingerprint, so no raw identity or caller-supplied `user_id` is trusted.
+- Opaque rotating bearer tokens are rejected as partition keys; Gateway must provide a stable subject claim
+  or verified identity header, preventing token refreshes from looking like data resets.
+- PostgreSQL tables and indexes are created automatically on the first request for each caller.
+- Existing tool names, structured responses and parameterized SQL are preserved. PostgreSQL inserts use
+  `RETURNING id` internally so recurring and investment workflows keep their record IDs.
+- `backup_database` remains a SQLite file snapshot; hosted PostgreSQL backups belong to the database provider.
+  Use `export_csv` for a portable copy.
+- Gateway configuration now uses `DATABASE_URL` instead of an unverified local `/app` or `/tmp` SQLite path.
+
 # What changed in v2.2
 
 ## Secure hosted defaults

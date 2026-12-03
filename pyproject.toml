@@ -1,9 +1,10 @@
 [project]
 name = "expense-tracker-mcp-server"
-version = "2.2.0"
-description = "Personal finance MCP server: expenses, budgets, analysis, recurring items and investments (FastMCP + SQLite)"
+version = "2.3.0"
+description = "Personal finance MCP server: expenses, budgets, analysis, recurring items and investments (FastMCP + SQLite/PostgreSQL)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fastmcp>=4.2.6",
+    "psycopg[binary]>=3.2.3",
 ]

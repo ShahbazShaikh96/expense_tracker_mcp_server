@@ -25,4 +25,11 @@ assert result["auth_required"] is True
 assert result["storage"] == "no caller-scoped database selected"
 assert "No authenticated user identity" in result["error"]
 
+# A rotating opaque bearer token must not become a new user database.
+main._TRUST_GATEWAY_TOKEN = True
+main.get_http_headers = lambda **_: {"authorization": "Bearer opaque-token"}
+rotating = main.account_info()
+assert rotating["ok"] is False
+assert "No authenticated user identity" in rotating["error"]
+
 print("Authentication guard passed ✅")
